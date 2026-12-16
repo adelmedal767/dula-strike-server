@@ -3,8 +3,8 @@
  * HTTP:  GET /health, GET /ready, GET /rooms,
  *        POST /auth/register | /auth/login | /auth/guest
  * WS:    /ws — first message must be { k:'auth', token } (token never travels
- *        in the URL, so it cannot leak into proxy/access logs). A legacy
- *        ?token= query is still accepted for old clients.
+ *        in the URL, so it cannot leak into proxy/access logs; the legacy
+ *        ?token= query was removed in v1.6 for exactly that reason).
  *
  * Environment (names only; values live in the Railway dashboard):
  *   PORT                      injected by Railway
@@ -63,9 +63,11 @@ const json = (req, res, status, body) => {
 };
 const readBody = (req) => new Promise((resolve, reject) => {
   let data = '';
+  let bytes = 0;
   req.on('data', (chunk) => {
+    bytes += chunk.length;
+    if (bytes > MAX_PACKET_BYTES) { reject(new Error('too_large')); req.destroy(); return; }
     data += chunk;
-    if (data.length > MAX_PACKET_BYTES) { reject(new Error('too_large')); req.destroy(); }
   });
   req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch { reject(new Error('bad_json')); } });
   req.on('error', reject);
@@ -84,7 +86,7 @@ function authAllowed(req) {
 }
 
 const healthBody = () => ({
-  ok: true, service: 'dula-strike-free-online', version: 2,
+  ok: true, service: 'dula-strike-free-online', version: 3,
   uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
   rooms: core.rooms.size, players: [...clients.values()].filter((c) => c.account).length,
   queued: core.queue.length,
@@ -103,7 +105,10 @@ const http = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/rooms') return json(req, res, 200, { rooms: core.publicRooms() });
     if (req.method === 'POST' && ['/auth/register', '/auth/login', '/auth/guest'].includes(url.pathname)) {
-      if (!authAllowed(req)) return json(req, res, 429, { error: 'rate_limit' });
+      if (!authAllowed(req)) {
+        res.setHeader('retry-after', '60');
+        return json(req, res, 429, { error: 'rate_limit' });
+      }
       const body = await readBody(req);
       const session = url.pathname.endsWith('register') ? core.register(body)
         : url.pathname.endsWith('login') ? core.login(body)
@@ -121,12 +126,13 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PACKET_BYTES }
 http.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname !== '/ws') return socket.destroy();
+  // Browser origin gate in production when an allowlist is configured.
+  if (production && allowedOrigins.length && !allowedOrigins.includes('*')
+    && req.headers.origin && !allowedOrigins.includes(req.headers.origin)) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
-    const state = { account: null, roomCode: '', sent: 0, resetAt: Date.now() + 1000 };
+    const state = { account: null, roomCode: '', sent: 0, resetAt: Date.now() + 1000, kindBuckets: {} };
     clients.set(ws, state);
-    const legacy = core.authenticate(url.searchParams.get('token'));
-    if (legacy) welcome(ws, legacy);
-    else state.authTimer = setTimeout(() => { try { ws.close(4401, 'auth_timeout'); } catch { /* gone */ } }, 5000);
+    state.authTimer = setTimeout(() => { try { ws.close(4401, 'auth_timeout'); } catch { /* gone */ } }, 5000);
     ws.on('message', (raw) => handle(ws, raw));
     ws.on('close', () => {
       clearTimeout(state.authTimer);
@@ -142,13 +148,35 @@ http.on('upgrade', (req, socket, head) => {
 });
 
 function send(ws, obj) { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function friendPacket(account, extra = {}) {
+  const state = core.friendState(account);
+  return {
+    k: 'friends', friends: state.friends,
+    friendRequests: { incoming: state.incoming, outgoing: state.outgoing },
+    partyInvites: state.partyInvites, ...extra,
+  };
+}
+function sendFriendState(ws, account, extra = {}) { send(ws, friendPacket(account, extra)); }
+function notifyAccount(accountId, packet) {
+  for (const [ws, c] of clients) if (c.account?.id === accountId) send(ws, packet);
+}
+function notifyFriendState(accountId, extra = {}) {
+  const account = core._loadById(accountId);
+  if (account) notifyAccount(accountId, friendPacket(account, extra));
+}
 function welcome(ws, account) {
   const c = clients.get(ws);
   if (!c) return;
   clearTimeout(c.authTimer);
   c.account = account;
   core.setPresence(account, 'online');
-  send(ws, { k: 'welcome', user: core.publicUser(account), rooms: core.publicRooms(), friends: core.listFriends(account) });
+  const friendState = core.friendState(account);
+  send(ws, {
+    k: 'welcome', user: core.publicUser(account), rooms: core.publicRooms(),
+    friends: friendState.friends, friendRequests: {
+      incoming: friendState.incoming, outgoing: friendState.outgoing,
+    }, partyInvites: friendState.partyInvites,
+  });
   notifyFriends(account);
 }
 function notifyFriends(account) {
@@ -160,8 +188,7 @@ function notifyFriends(account) {
   const friendIds = new Set(core.listFriends(account).map((f) => f.id));
   for (const [ws, c] of clients) {
     if (!c.account || c.account.id === account.id) continue;
-    const theirs = c.account.friends && c.account.friends.has(account.id);
-    if (friendIds.has(c.account.id) || theirs) send(ws, packet);
+    if (friendIds.has(c.account.id)) send(ws, packet);
   }
 }
 function broadcastRoom(code) {
@@ -169,6 +196,13 @@ function broadcastRoom(code) {
   if (!room) return;
   const snap = { k: 'snapshot', room: core.snapshot(room), ts: Date.now() };
   for (const [ws, c] of clients) if (c.roomCode === code) send(ws, snap);
+}
+function checkViolations(ws, c) {
+  const room = core.rooms.get(c.roomCode);
+  const player = room?.players.get(c.account?.id);
+  if (player && player.violations >= 30) {
+    try { ws.close(4403, 'violations'); } catch { /* gone */ }
+  }
 }
 function handle(ws, raw) {
   const c = clients.get(ws);
@@ -178,6 +212,16 @@ function handle(ws, raw) {
   if (++c.sent > 90) return send(ws, { k: 'error', error: 'rate_limit' });
   let msg;
   try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { k: 'error', error: 'bad_json' }); }
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.k !== 'string') {
+    return send(ws, { k: 'error', error: 'bad_packet' });
+  }
+  // Per-kind ceilings on top of the global socket budget.
+  const KIND_LIMIT = { input: 40, shoot: 20, buy: 10, grenade: 4, create: 4, join: 8, quick: 8, friend: 10, friendRequest: 10, friendRespond: 10, friendCancel: 10, friendRemove: 10, partyInvite: 10, partyRespond: 10, game: 90, presence: 10, ping: 10 };
+  const kindLimit = KIND_LIMIT[msg.k] ?? 20;
+  const bucket = c.kindBuckets[msg.k] || { count: 0, resetAt: now + 1000 };
+  if (now > bucket.resetAt) { bucket.count = 0; bucket.resetAt = now + 1000; }
+  c.kindBuckets[msg.k] = bucket;
+  if (++bucket.count > kindLimit) return send(ws, { k: 'error', error: 'rate_limit' });
   if (!c.account) {
     if (msg.k === 'auth') {
       const account = core.authenticate(msg.token);
@@ -209,10 +253,115 @@ function handle(ws, raw) {
       case 'team': room = core.setTeam(c.account, c.roomCode, msg.team); break;
       case 'ready': room = core.setReady(c.account, c.roomCode, msg.ready); break;
       case 'start': room = core.startRoom(c.account, c.roomCode); break;
-      case 'input': core.applyInput(c.account, c.roomCode, msg); return;
-      case 'shoot': send(ws, { k: 'shot', ...core.shoot(c.account, c.roomCode, msg) }); return broadcastRoom(c.roomCode);
-      case 'friend': return send(ws, { k: 'friends', friends: core.addFriend(c.account, msg.friendId) });
-      case 'friends': return send(ws, { k: 'friends', friends: core.listFriends(c.account) });
+      case 'input': core.applyInput(c.account, c.roomCode, msg); return checkViolations(ws, c);
+      case 'buy': send(ws, { k: 'bought', ...core.buy(c.account, c.roomCode, msg.item) }); broadcastRoom(c.roomCode); return;
+      case 'grenade': send(ws, { k: 'grenadeResult', ...core.grenade(c.account, c.roomCode, msg) }); broadcastRoom(c.roomCode); return checkViolations(ws, c);
+      case 'shoot': send(ws, { k: 'shot', ...core.shoot(c.account, c.roomCode, msg) }); broadcastRoom(c.roomCode); return checkViolations(ws, c);
+      case 'friend':
+      case 'friendRequest': {
+        const result = core.requestFriend(c.account, msg.friendId);
+        sendFriendState(ws, c.account, { status: result.status, other: result.other });
+        if (result.status === 'request_sent') {
+          notifyAccount(result.other.id, {
+            k: 'friendRequest', from: core.publicUser(c.account),
+          });
+          notifyFriendState(result.other.id, { status: 'request_received', other: core.publicUser(c.account) });
+        } else if (result.status === 'request_accepted') {
+          notifyAccount(result.other.id, {
+            k: 'friendRequestResult', status: result.status, from: core.publicUser(c.account),
+          });
+          notifyFriendState(result.other.id, { status: result.status, other: core.publicUser(c.account) });
+          notifyFriends(c.account);
+          const otherAccount = core._loadById(result.other.id);
+          if (otherAccount) notifyFriends(otherAccount);
+        }
+        return;
+      }
+      case 'friendRespond': {
+        const result = core.respondFriendRequest(c.account, msg.friendId, msg.accept !== false);
+        sendFriendState(ws, c.account, { status: result.status, other: result.other });
+        notifyAccount(result.other.id, {
+          k: 'friendRequestResult', status: result.status, from: core.publicUser(c.account),
+        });
+        notifyFriendState(result.other.id, { status: result.status, other: core.publicUser(c.account) });
+        notifyFriends(c.account);
+        const otherAccount = core._loadById(result.other.id);
+        if (otherAccount) notifyFriends(otherAccount);
+        return;
+      }
+      case 'friendCancel': {
+        const result = core.cancelFriendRequest(c.account, msg.friendId);
+        sendFriendState(ws, c.account, { status: result.status, other: result.other });
+        notifyFriendState(result.other.id, { status: result.status, other: core.publicUser(c.account) });
+        return;
+      }
+      case 'friendRemove': {
+        const result = core.removeFriend(c.account, msg.friendId);
+        sendFriendState(ws, c.account, { status: result.status, other: result.other });
+        notifyFriendState(result.other.id, { status: result.status, other: core.publicUser(c.account) });
+        return;
+      }
+      case 'partyInvite': {
+        const result = core.createPartyInvite(c.account, msg.friendId, c.roomCode);
+        send(ws, { k: 'partyInviteSent', invite: result.invite, other: result.other });
+        sendFriendState(ws, c.account, { status: 'party_invite_sent', other: result.other });
+        notifyAccount(result.other.id, {
+          k: 'partyInvite', invite: result.invite, from: core.publicUser(c.account),
+        });
+        notifyFriendState(result.other.id, { status: 'party_invite_received', other: core.publicUser(c.account) });
+        return;
+      }
+      case 'partyRespond': {
+        const result = core.respondPartyInvite(c.account, msg.fromId, msg.accept !== false);
+        notifyAccount(result.other.id, {
+          k: 'partyInviteResult', status: result.status, accepted: result.accepted,
+          from: core.publicUser(c.account), code: result.code,
+        });
+        notifyFriendState(result.other.id, { status: result.status, other: core.publicUser(c.account) });
+        if (result.accepted && result.room) {
+          c.roomCode = result.room.code;
+          send(ws, { k: 'room', room: core.snapshot(result.room), partyAccepted: true });
+          broadcastRoom(result.room.code);
+          notifyFriends(c.account);
+        }
+        sendFriendState(ws, c.account, { status: result.status, other: result.other });
+        return;
+      }
+      case 'game': {
+        // Gameplay relay for server rooms/party/quick match. This removes
+        // the public MQTT dependency for server matches. Identity fields are
+        // overwritten from the authenticated room membership; gameplay is
+        // still host-relayed, not full authoritative anti-cheat.
+        const room = c.roomCode ? core.rooms.get(c.roomCode) : null;
+        const member = room?.players.get(c.account.id);
+        const packet = msg.packet;
+        const allowed = new Set([
+          'hi', 'ready', 'team', 'start', 'assign', 'syncRequest', 'snap', 'me',
+          'hit', 'hitAck', 'dead', 'grenade', 'restart', 'round', 'bye',
+        ]);
+        if (!room || !member || !room.started || !packet || typeof packet !== 'object'
+          || !allowed.has(packet.k) || JSON.stringify(packet).length > 16384) {
+          return send(ws, { k: 'error', error: 'game_packet_rejected' });
+        }
+        const relay = {
+          ...packet,
+          id: c.account.id,
+          session: c.account.id,
+          n: member.name,
+          pid: c.account.playerId,
+          team: member.team,
+          from: room.hostId === c.account.id ? 'host' : 'player',
+          map: room.map,
+          started: true,
+        };
+        for (const [peerWs, peer] of clients) {
+          if (peerWs !== ws && peer.roomCode === room.code && peer.account) {
+            send(peerWs, { k: 'game', packet: relay, fromId: c.account.id });
+          }
+        }
+        return;
+      }
+      case 'friends': return sendFriendState(ws, c.account);
       case 'presence': {
         const presence = core.setPresence(c.account, msg.status, c.roomCode);
         notifyFriends(c.account);

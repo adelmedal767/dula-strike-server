@@ -111,3 +111,45 @@ Email/password recovery, account deletion/export UI, moderation/report queue,
 ranked seasons, full map collision/LOS + grenade/economy authority,
 reconnect-to-match, and a Postgres/Supabase adapter. Update the privacy/Data
 Safety docs in the same change that first enables this for real players.
+
+## v1.6.0 security hardening (deploy notes)
+
+Ship `core.mjs` + `server.mjs` together (GitHub repo → Railway redeploy);
+the game client in the same release speaks the new packets. Changes:
+
+- Server-owned economy: `buy` packet (prices/caps/buy window enforced
+  server-side), unowned-weapon switch claims ignored, grenade inventory
+  and HE/molotov damage computed server-side (`grenade` packet).
+- Shot replay dedupe (`shotId`), turn-rate cap, input seq-jump rejection,
+  per-kind WS rate limits, violation counter (socket closed at 30),
+  late joiners wait for the next round.
+- Legacy `?token=` WS auth removed: token only in the first WS message.
+  Production WS upgrades are origin-checked when `DULA_ALLOWED_ORIGINS`
+  is set — keep it set to the game origin(s).
+- LOS: enforced only when map colliders are passed as `collidersByMap`
+  to `FreeOnlineCore` (snapshot reports `losEnforced`). The standalone
+  server does not yet bundle collider data, so wall-penetration shots
+  are still possible on the free server until colliders are exported
+  from the game maps and wired in. Do not claim full anti-cheat.
+- Client integration still needed in match code: send `buy`/`grenade`
+  packets and `shotId`s, and drive gameplay from server snapshots.
+  Until then live gameplay remains on the untrusted MQTT relay, which
+  v1.6 hardens (replay guard, teleport rubber-band, monotonic vitals,
+  addressed-hit requirement) but cannot make authoritative.
+
+
+## v1.6.1 friends / party deploy notes
+
+Ship `core.mjs`, `server.mjs`, and `store.mjs` together (GitHub repo →
+Railway redeploy), then publish the v1.6.1 client. The SQLite schema migrates
+in place to version 2 and adds `friend_requests`; keep the existing `/data`
+volume. Legacy one-way `friends` rows from v1.6.0 are intentionally surfaced
+as pending incoming/outgoing requests, so already-sent adds appear for the
+recipient after redeploy. New packets: `friendRequest`, `friendRespond`,
+`friendCancel`, `friendRemove`, `partyInvite`, and `partyRespond`. Health
+reports version 3. Verify `/health`, then test two accounts: request →
+recipient notification → accept → party invite → accept → same lobby →
+ready/start, then confirm both players see each other and movement syncs.
+Server-room gameplay packets relay through this authenticated WebSocket
+(`game` packet, identity/team overwritten server-side); it is host-relayed,
+not full authoritative anti-cheat. MQTT remains only as the no-server fallback.

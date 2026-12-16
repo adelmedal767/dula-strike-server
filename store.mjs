@@ -17,7 +17,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export const STORE_SCHEMA_VERSION = 1;
+export const STORE_SCHEMA_VERSION = 2;
 
 /* Account record shape exchanged with core.mjs (never sent to clients as-is):
  * { id, playerId, username, displayName, salt, passwordHash, createdAt,
@@ -33,6 +33,7 @@ export class MemoryAccountStore {
     this.byUsername = new Map();
     this.byPlayerId = new Map();
     this.friends = new Map(); // accountId -> Set<friendId>
+    this.friendRequests = new Map(); // `${fromId}:${toId}` -> {fromId,toId,createdAt}
   }
   createAccount(account) {
     if (this.byUsername.has(account.username)) throw new Error('username_taken');
@@ -50,7 +51,28 @@ export class MemoryAccountStore {
     if (!this.friends.has(accountId)) this.friends.set(accountId, new Set());
     this.friends.get(accountId).add(friendId);
   }
+  removeFriend(accountId, friendId) { this.friends.get(accountId)?.delete(friendId); }
+  hasFriend(accountId, friendId) { return !!this.friends.get(accountId)?.has(friendId); }
   listFriendIds(accountId) { return [...(this.friends.get(accountId) || [])]; }
+  listIncomingFriendIds(accountId) {
+    return [...this.friends.entries()]
+      .filter(([, ids]) => ids.has(accountId))
+      .map(([id]) => id);
+  }
+  addFriendRequest(fromId, toId, createdAt = Date.now()) {
+    const key = `${fromId}:${toId}`;
+    if (!this.friendRequests.has(key)) this.friendRequests.set(key, { fromId, toId, createdAt });
+    return { ...this.friendRequests.get(key) };
+  }
+  removeFriendRequest(fromId, toId) { this.friendRequests.delete(`${fromId}:${toId}`); }
+  hasFriendRequest(fromId, toId) { return this.friendRequests.has(`${fromId}:${toId}`); }
+  listFriendRequests(accountId) {
+    const all = [...this.friendRequests.values()].sort((a, b) => a.createdAt - b.createdAt);
+    return {
+      incoming: all.filter((r) => r.toId === accountId).map((r) => ({ ...r })),
+      outgoing: all.filter((r) => r.fromId === accountId).map((r) => ({ ...r })),
+    };
+  }
   addStats(accountId, delta = {}) {
     const row = this.byId.get(accountId);
     if (!row) return;
@@ -105,6 +127,15 @@ export class SqliteAccountStore {
         matches INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_friends_friend ON friends(friend_id);
+      CREATE TABLE IF NOT EXISTS friend_requests(
+        from_id    TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        to_id      TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(from_id, to_id),
+        CHECK(from_id <> to_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests(from_id, created_at);
       INSERT INTO schema_meta(key, value) VALUES('version', '${STORE_SCHEMA_VERSION}')
         ON CONFLICT(key) DO NOTHING;
     `);
@@ -149,9 +180,43 @@ export class SqliteAccountStore {
     this.db.prepare('INSERT OR IGNORE INTO friends(account_id, friend_id, created_at) VALUES(?,?,?)')
       .run(accountId, friendId, Date.now());
   }
+  removeFriend(accountId, friendId) {
+    this.db.prepare('DELETE FROM friends WHERE account_id = ? AND friend_id = ?').run(accountId, friendId);
+  }
+  hasFriend(accountId, friendId) {
+    return !!this.db.prepare('SELECT 1 AS ok FROM friends WHERE account_id = ? AND friend_id = ?')
+      .get(accountId, friendId);
+  }
   listFriendIds(accountId) {
     return this.db.prepare('SELECT friend_id FROM friends WHERE account_id = ? ORDER BY created_at')
       .all(accountId).map((r) => r.friend_id);
+  }
+  listIncomingFriendIds(accountId) {
+    return this.db.prepare('SELECT account_id FROM friends WHERE friend_id = ? ORDER BY created_at')
+      .all(accountId).map((r) => r.account_id);
+  }
+  addFriendRequest(fromId, toId, createdAt = Date.now()) {
+    this.db.prepare('INSERT OR IGNORE INTO friend_requests(from_id, to_id, created_at) VALUES(?,?,?)')
+      .run(fromId, toId, createdAt);
+    const row = this.db.prepare('SELECT from_id, to_id, created_at FROM friend_requests WHERE from_id = ? AND to_id = ?')
+      .get(fromId, toId);
+    return { fromId: row.from_id, toId: row.to_id, createdAt: row.created_at };
+  }
+  removeFriendRequest(fromId, toId) {
+    this.db.prepare('DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?').run(fromId, toId);
+  }
+  hasFriendRequest(fromId, toId) {
+    return !!this.db.prepare('SELECT 1 AS ok FROM friend_requests WHERE from_id = ? AND to_id = ?')
+      .get(fromId, toId);
+  }
+  listFriendRequests(accountId) {
+    const map = (rows) => rows.map((r) => ({ fromId: r.from_id, toId: r.to_id, createdAt: r.created_at }));
+    return {
+      incoming: map(this.db.prepare(
+        'SELECT from_id, to_id, created_at FROM friend_requests WHERE to_id = ? ORDER BY created_at').all(accountId)),
+      outgoing: map(this.db.prepare(
+        'SELECT from_id, to_id, created_at FROM friend_requests WHERE from_id = ? ORDER BY created_at').all(accountId)),
+    };
   }
   addStats(accountId, delta = {}) {
     const d = (k) => (Number.isFinite(delta[k]) ? Math.trunc(delta[k]) : 0);
