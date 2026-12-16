@@ -39,7 +39,8 @@ try {
 }
 const core = new FreeOnlineCore({ secret: secret || undefined, store });
 const startedAt = Date.now();
-const clients = new Map(); // ws -> {account, roomCode, sent, resetAt}
+const clients = new Map();
+const pendingLeaves = new Map(); // accountId -> timer (reconnect grace) // ws -> {account, roomCode, sent, resetAt}
 
 const allowedOrigins = String(env.DULA_ALLOWED_ORIGINS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
@@ -117,7 +118,7 @@ function authAllowed(req) {
 }
 
 const healthBody = () => ({
-  ok: true, service: 'dula-strike-free-online', version: 4,
+  ok: true, service: 'dula-strike-free-online', version: 5,
   uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
   rooms: core.rooms.size, players: [...clients.values()].filter((c) => c.account).length,
   queued: core.queue.length,
@@ -171,7 +172,23 @@ http.on('upgrade', (req, socket, head) => {
       clients.delete(ws);
       if (c?.account) {
         const stillConnected = [...clients.values()].some((x) => x.account?.id === c.account.id);
-        if (c.roomCode) { core.leaveRoom(c.account, c.roomCode); broadcastRoom(c.roomCode); }
+        if (c.roomCode && !stillConnected) {
+          // Reconnect grace: a dropped socket mid-match must not eject the
+          // player from the room. Membership is held 30 s; welcome()
+          // restores it if the client reconnects in time.
+          const room = core.rooms.get(c.roomCode);
+          if (room?.started && room.players.has(c.account.id)) {
+            const account = c.account, code = c.roomCode;
+            clearTimeout(pendingLeaves.get(account.id));
+            pendingLeaves.set(account.id, setTimeout(() => {
+              pendingLeaves.delete(account.id);
+              const back = [...clients.values()].some((x) => x.account?.id === account.id);
+              if (!back) { core.leaveRoom(account, code); broadcastRoom(code); }
+            }, 30000));
+          } else {
+            core.leaveRoom(c.account, c.roomCode); broadcastRoom(c.roomCode);
+          }
+        }
         if (!stillConnected) { core.setOffline(c.account); notifyFriends(c.account); }
       }
     });
@@ -200,7 +217,13 @@ function welcome(ws, account) {
   if (!c) return;
   clearTimeout(c.authTimer);
   c.account = account;
+  clearTimeout(pendingLeaves.get(account.id));
+  pendingLeaves.delete(account.id);
   core.setPresence(account, 'online');
+  // Restore room membership after a mid-match reconnect.
+  for (const room of core.rooms.values()) {
+    if (room.players.has(account.id)) { c.roomCode = room.code; break; }
+  }
   const friendState = core.friendState(account);
   send(ws, {
     k: 'welcome', user: core.publicUser(account), rooms: core.publicRooms(),
@@ -208,6 +231,10 @@ function welcome(ws, account) {
       incoming: friendState.incoming, outgoing: friendState.outgoing,
     }, partyInvites: friendState.partyInvites,
   });
+  if (c.roomCode) {
+    const room = core.rooms.get(c.roomCode);
+    if (room) send(ws, { k: 'room', room: core.snapshot(room) });
+  }
   notifyFriends(account);
 }
 function notifyFriends(account) {
@@ -368,7 +395,7 @@ function handle(ws, raw) {
         const packet = msg.packet;
         const allowed = new Set([
           'hi', 'ready', 'team', 'start', 'assign', 'syncRequest', 'snap', 'me',
-          'hit', 'hitAck', 'dead', 'grenade', 'restart', 'round', 'bye',
+          'hit', 'hitAck', 'dead', 'grenade', 'restart', 'round', 'bye', 'shot',
         ]);
         if (!room || !member || !room.started || !packet || typeof packet !== 'object'
           || !allowed.has(packet.k) || JSON.stringify(packet).length > 16384) {
@@ -416,8 +443,15 @@ function handle(ws, raw) {
   } catch (e) { send(ws, { k: 'error', error: e.message || 'bad_request' }); }
 }
 
+// Lobby heartbeat only. Broadcasting full room snapshots at 15 Hz during a
+// match competed with gameplay packets on the same socket for no benefit:
+// clients already receive room state on every lobby change.
+let tickCount = 0;
 const tick = setInterval(() => {
-  for (const room of core.rooms.values()) if (room.started) broadcastRoom(room.code);
+  tickCount++;
+  for (const room of core.rooms.values()) {
+    if (!room.started || tickCount % 15 === 0) broadcastRoom(room.code);
+  }
 }, 1000 / 15);
 tick.unref?.();
 
