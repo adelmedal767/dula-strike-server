@@ -1,0 +1,15 @@
+{
+  "name": "dula-strike-free-online",
+  "private": true,
+  "version": "0.9.0",
+  "type": "module",
+  "description": "DULA STRIKE free authoritative lobby/account server (Railway Free + SQLite volume)",
+  "engines": { "node": ">=22.5" },
+  "scripts": {
+    "start": "node server.mjs",
+    "backup": "node backup.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  }
+}
