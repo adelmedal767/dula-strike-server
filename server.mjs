@@ -43,15 +43,46 @@ const clients = new Map(); // ws -> {account, roomCode, sent, resetAt}
 
 const allowedOrigins = String(env.DULA_ALLOWED_ORIGINS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
+/* First-party app shells do not have a normal web origin:
+ * - Electron/Tauri desktop loads the game from file:// (the WebSocket
+ *   handshake sends Origin: file://; fetch sends the opaque Origin: null).
+ * - Capacitor uses capacitor://localhost / https://localhost.
+ * - Tauri uses tauri://localhost / https://tauri.localhost.
+ * These must work even when DULA_ALLOWED_ORIGINS only lists the Surge site,
+ * otherwise account creation succeeds over HTTP and the live WebSocket is
+ * destroyed, which the client used to misreport as "Server unreachable".
+ * Auth is a bearer token sent in the first WS message / POST body, never a
+ * cookie, so allowing these shell origins does not create a CSRF session. */
+const FIRST_PARTY_APP_ORIGINS = new Set([
+  'null', 'file://',
+  'capacitor://localhost', 'ionic://localhost',
+  'https://localhost', 'http://localhost',
+  'tauri://localhost', 'https://tauri.localhost',
+  'app://.', 'app://dula-strike',
+  'https://itch.io', 'https://html-classic.itch.zone',
+]);
+function isAllowedOrigin(origin) {
+  if (!production || !origin) return true;
+  if (!allowedOrigins.length || allowedOrigins.includes('*')) return true;
+  if (allowedOrigins.includes(origin) || FIRST_PARTY_APP_ORIGINS.has(origin)) return true;
+  // Local development / preview servers on any port.
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+}
 function corsHeaders(req) {
   const origin = req.headers.origin || '';
-  const allowed = !production || allowedOrigins.includes(origin) || allowedOrigins.includes('*');
-  return {
-    'access-control-allow-origin': allowed && origin ? origin : (production ? 'null' : '*'),
+  const headers = {
     'access-control-allow-headers': 'content-type,authorization',
     'access-control-allow-methods': 'GET,POST,OPTIONS',
     vary: 'origin',
   };
+  if (origin && isAllowedOrigin(origin)) {
+    headers['access-control-allow-origin'] = origin;
+  } else if (!origin && !production) {
+    headers['access-control-allow-origin'] = '*';
+  }
+  // Disallowed origins get no ACAO header at all; returning the literal
+  // string "null" for them only masked the real desktop-origin bug.
+  return headers;
 }
 const json = (req, res, status, body) => {
   const data = JSON.stringify(body);
@@ -86,7 +117,7 @@ function authAllowed(req) {
 }
 
 const healthBody = () => ({
-  ok: true, service: 'dula-strike-free-online', version: 3,
+  ok: true, service: 'dula-strike-free-online', version: 4,
   uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
   rooms: core.rooms.size, players: [...clients.values()].filter((c) => c.account).length,
   queued: core.queue.length,
@@ -126,9 +157,9 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PACKET_BYTES }
 http.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname !== '/ws') return socket.destroy();
-  // Browser origin gate in production when an allowlist is configured.
-  if (production && allowedOrigins.length && !allowedOrigins.includes('*')
-    && req.headers.origin && !allowedOrigins.includes(req.headers.origin)) return socket.destroy();
+  // Browser/app-shell origin gate in production. Electron file:// and the
+  // other first-party shells above are allowed; unknown web origins are not.
+  if (production && req.headers.origin && !isAllowedOrigin(req.headers.origin)) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
     const state = { account: null, roomCode: '', sent: 0, resetAt: Date.now() + 1000, kindBuckets: {} };
     clients.set(ws, state);
